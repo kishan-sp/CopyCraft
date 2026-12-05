@@ -1,8 +1,17 @@
 'use client';
 
-import { useState, useMemo, useEffect, useTransition } from 'react';
-import { WritingMode, AnalysisResult, SentenceAnalysis, SentenceRole } from '@/lib/types';
+import { useState, useMemo, useEffect, useTransition, useRef } from 'react';
+import {
+  WritingMode,
+  StudioMode,
+  AnalysisResult,
+  ResumeAnalysisResult,
+  SentenceAnalysis,
+  SentenceRole,
+  JobListing
+} from '@/lib/types';
 import { analyzeLocally } from '@/lib/heuristics';
+import { analyzeResumeLocally, scoreSkillsMatch } from '@/lib/jobHeuristics';
 
 type ThemeMode = 'dark' | 'light' | 'system';
 type EditorFont = 'sans' | 'serif' | 'mono';
@@ -211,9 +220,33 @@ function CadenceLineGraph({
 }
 
 export default function Page() {
+  const [studio, setStudio] = useState<StudioMode>('content');
+
+  // Content Mode State
   const [text, setText] = useState('');
   const [mode, setMode] = useState<WritingMode>('x');
   const [view, setView] = useState<'draft' | 'story'>('draft');
+  const [auditResult, setAuditResult] = useState<AnalysisResult | null>(null);
+  const [soWhatChain, setSoWhatChain] = useState<string[] | null>(null);
+  const [isDrilling, startDrilling] = useTransition();
+
+  // Job Hunt Mode State
+  const [resumeText, setResumeText] = useState('');
+  const [masterResume, setMasterResume] = useState('');
+  const [skillsInput, setSkillsInput] = useState('');
+  const [savedJobs, setSavedJobs] = useState<JobListing[]>([]);
+  const [feedJobs, setFeedJobs] = useState<JobListing[]>([]);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [jobView, setJobView] = useState<'resume' | 'story' | 'jd'>('resume');
+  const [showAddJob, setShowAddJob] = useState(false);
+  const [newJobTitle, setNewJobTitle] = useState('');
+  const [newJobCompany, setNewJobCompany] = useState('');
+  const [newJobJd, setNewJobJd] = useState('');
+  const [isFetchingJobs, setIsFetchingJobs] = useState(false);
+  const [resumeAuditResult, setResumeAuditResult] = useState<ResumeAnalysisResult | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Shared Settings & Controls
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [editorFont, setEditorFont] = useState<EditorFont>('sans');
   const [fontSize, setFontSize] = useState<FontSize>('md');
@@ -223,13 +256,10 @@ export default function Page() {
   const [selectedModel, setSelectedModel] = useState('');
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [isAuditing, startAuditing] = useTransition();
-  const [auditResult, setAuditResult] = useState<AnalysisResult | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [selectedSentenceIndex, setSelectedSentenceIndex] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [soWhatChain, setSoWhatChain] = useState<string[] | null>(null);
-  const [isDrilling, startDrilling] = useTransition();
 
   useEffect(() => {
     const savedKey = localStorage.getItem('copycraft_api_key');
@@ -238,11 +268,29 @@ export default function Page() {
     const savedFont = localStorage.getItem('copycraft_font') as EditorFont | null;
     const savedSize = localStorage.getItem('copycraft_font_size') as FontSize | null;
     const savedGrid = localStorage.getItem('copycraft_grid');
+    const savedSkills = localStorage.getItem('copycraft_skills');
+    const savedMaster = localStorage.getItem('copycraft_master_resume');
+    const savedResumeDraft = localStorage.getItem('copycraft_resume_draft');
+    const savedJobsJson = localStorage.getItem('copycraft_saved_jobs');
 
     if (savedTheme) setTheme(savedTheme);
     if (savedFont) setEditorFont(savedFont);
     if (savedSize) setFontSize(savedSize);
     if (savedGrid !== null) setShowGrid(savedGrid === 'true');
+    if (savedSkills) setSkillsInput(savedSkills);
+    if (savedMaster) setMasterResume(savedMaster);
+    if (savedResumeDraft) setResumeText(savedResumeDraft);
+    else if (savedMaster) setResumeText(savedMaster);
+    if (savedJobsJson) {
+      try {
+        const parsed = JSON.parse(savedJobsJson);
+        if (Array.isArray(parsed)) {
+          setSavedJobs(parsed);
+          if (parsed.length > 0) setSelectedJobId(parsed[0].id);
+        }
+      } catch {}
+    }
+
     if (savedKey) {
       setApiKey(savedKey);
       fetchModels(savedKey, savedModel || undefined);
@@ -257,9 +305,7 @@ export default function Page() {
 
   useEffect(() => {
     const root = document.documentElement;
-    const apply = (isDark: boolean) => {
-      root.classList.toggle('dark', isDark);
-    };
+    const apply = (isDark: boolean) => root.classList.toggle('dark', isDark);
     if (theme === 'system') {
       const mq = window.matchMedia('(prefers-color-scheme: dark)');
       apply(mq.matches);
@@ -289,6 +335,39 @@ export default function Page() {
     const next = !showGrid;
     setShowGrid(next);
     localStorage.setItem('copycraft_grid', String(next));
+  };
+
+  const updateSkills = (val: string) => {
+    setSkillsInput(val);
+    localStorage.setItem('copycraft_skills', val);
+  };
+
+  const updateResumeText = (val: string) => {
+    setResumeText(val);
+    localStorage.setItem('copycraft_resume_draft', val);
+  };
+
+  const saveAsMaster = () => {
+    setMasterResume(resumeText);
+    localStorage.setItem('copycraft_master_resume', resumeText);
+  };
+
+  const resetToMaster = () => {
+    if (masterResume) updateResumeText(masterResume);
+  };
+
+  const handleResumeUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = String(reader.result || '');
+      updateResumeText(content);
+      setMasterResume(content);
+      localStorage.setItem('copycraft_master_resume', content);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const fetchModels = async (key: string, preserveModel?: string) => {
@@ -332,13 +411,95 @@ export default function Page() {
     localStorage.setItem('copycraft_model', model);
   };
 
-  const localAnalysis = useMemo(() => analyzeLocally(text, mode), [text, mode]);
-  const activeAnalysis = auditResult || localAnalysis;
-
-  const sentenceColors = useMemo(
-    () => computeSentenceColors(activeAnalysis.sentences),
-    [activeAnalysis.sentences]
+  // Job list helpers
+  const skillsList = useMemo(
+    () => skillsInput.split(',').map((s) => s.trim()).filter(Boolean),
+    [skillsInput]
   );
+
+  const allJobs = useMemo(() => {
+    const combined = [...savedJobs, ...feedJobs];
+    return combined
+      .map((job) => {
+        const match = scoreSkillsMatch(`${job.title} ${job.jd}`, skillsList);
+        return { ...job, matchPercent: match.percent, skillsMatched: match.matched };
+      })
+      .sort((a, b) => b.matchPercent - a.matchPercent);
+  }, [savedJobs, feedJobs, skillsList]);
+
+  const selectedJob = useMemo(
+    () => allJobs.find((j) => j.id === selectedJobId) || null,
+    [allJobs, selectedJobId]
+  );
+
+  const addCustomJob = () => {
+    if (!newJobTitle.trim() || !newJobJd.trim()) return;
+    const job: JobListing = {
+      id: `saved-${Date.now()}`,
+      title: newJobTitle.trim(),
+      company: newJobCompany.trim() || 'Custom',
+      jd: newJobJd.trim(),
+      source: 'saved'
+    };
+    const next = [job, ...savedJobs];
+    setSavedJobs(next);
+    localStorage.setItem('copycraft_saved_jobs', JSON.stringify(next));
+    setSelectedJobId(job.id);
+    setNewJobTitle('');
+    setNewJobCompany('');
+    setNewJobJd('');
+    setShowAddJob(false);
+  };
+
+  const deleteSavedJob = (id: string) => {
+    const next = savedJobs.filter((j) => j.id !== id);
+    setSavedJobs(next);
+    localStorage.setItem('copycraft_saved_jobs', JSON.stringify(next));
+    if (selectedJobId === id) setSelectedJobId(next[0]?.id || null);
+  };
+
+  const updateSelectedJobJd = (jd: string) => {
+    if (!selectedJob) return;
+    if (selectedJob.source === 'saved') {
+      const next = savedJobs.map((j) => (j.id === selectedJob.id ? { ...j, jd } : j));
+      setSavedJobs(next);
+      localStorage.setItem('copycraft_saved_jobs', JSON.stringify(next));
+    } else {
+      setFeedJobs((prev) => prev.map((j) => (j.id === selectedJob.id ? { ...j, jd } : j)));
+    }
+  };
+
+  const fetchJobFeed = async () => {
+    setIsFetchingJobs(true);
+    setAuditError(null);
+    try {
+      const query = skillsList.slice(0, 3).join(' ');
+      const res = await fetch(`/api/jobs?q=${encodeURIComponent(query)}`);
+      if (res.ok) {
+        const data = await res.json();
+        const incoming: JobListing[] = data.jobs || [];
+        setFeedJobs(incoming);
+        if (!selectedJobId && incoming.length > 0) setSelectedJobId(incoming[0].id);
+      }
+    } catch (err: any) {
+      setAuditError(err?.message || 'Failed to fetch job feed');
+    } finally {
+      setIsFetchingJobs(false);
+    }
+  };
+
+  // Analyses
+  const localContentAnalysis = useMemo(() => analyzeLocally(text, mode), [text, mode]);
+  const activeContentAnalysis = auditResult || localContentAnalysis;
+
+  const localResumeAnalysis = useMemo(
+    () => analyzeResumeLocally(resumeText, selectedJob?.jd || '', skillsList),
+    [resumeText, selectedJob?.jd, skillsList]
+  );
+  const activeResumeAnalysis = resumeAuditResult || localResumeAnalysis;
+
+  const activeSentences = studio === 'content' ? activeContentAnalysis.sentences : activeResumeAnalysis.sentences;
+  const sentenceColors = useMemo(() => computeSentenceColors(activeSentences), [activeSentences]);
 
   useEffect(() => {
     if (auditResult && auditResult.charCount !== text.length) {
@@ -348,6 +509,14 @@ export default function Page() {
     }
     setSoWhatChain(null);
   }, [text, auditResult]);
+
+  useEffect(() => {
+    if (resumeAuditResult && resumeAuditResult.charCount !== resumeText.length) {
+      setResumeAuditResult(null);
+      setAuditError(null);
+      setSelectedSentenceIndex(null);
+    }
+  }, [resumeText, resumeAuditResult]);
 
   const handleSoWhatDrill = () => {
     if (!text.trim()) return;
@@ -367,11 +536,8 @@ export default function Page() {
         });
         if (res.ok) {
           const data = await res.json();
-          if (data.apiError) {
-            setAuditError(data.apiError);
-          } else if (data.soWhatChain) {
-            setSoWhatChain(data.soWhatChain);
-          }
+          if (data.apiError) setAuditError(data.apiError);
+          else if (data.soWhatChain) setSoWhatChain(data.soWhatChain);
         }
       } catch (err: any) {
         setAuditError(err?.message || 'Network error during drill');
@@ -380,14 +546,15 @@ export default function Page() {
   };
 
   const handleListen = () => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) return;
+    const activeText = studio === 'content' ? text : resumeText;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !activeText.trim()) return;
     if (isSpeaking) {
       window.speechSynthesis.cancel();
       setIsSpeaking(false);
       return;
     }
     window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
+    const utterance = new SpeechSynthesisUtterance(activeText);
     utterance.rate = 1.0;
     utterance.onend = () => setIsSpeaking(false);
     utterance.onerror = () => setIsSpeaking(false);
@@ -396,27 +563,42 @@ export default function Page() {
   };
 
   const handleAudit = () => {
-    if (!text.trim()) return;
+    const activeText = studio === 'content' ? text : resumeText;
+    if (!activeText.trim()) return;
     setAuditError(null);
     startAuditing(async () => {
       try {
+        const payload =
+          studio === 'content'
+            ? {
+                text,
+                mode,
+                apiKey: apiKey.trim() || undefined,
+                model: selectedModel || undefined
+              }
+            : {
+                action: 'resume_audit',
+                text: resumeText,
+                jd: selectedJob?.jd || '',
+                skills: skillsList,
+                apiKey: apiKey.trim() || undefined,
+                model: selectedModel || undefined
+              };
+
         const res = await fetch('/api/audit', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            mode,
-            apiKey: apiKey.trim() || undefined,
-            model: selectedModel || undefined
-          })
+          body: JSON.stringify(payload)
         });
         if (res.ok) {
           const data = await res.json();
           if (data.apiError) {
             setAuditError(data.apiError);
-          } else {
+          } else if (studio === 'content') {
             setAuditResult(data);
             if (data.soWhatChain) setSoWhatChain(data.soWhatChain);
+          } else {
+            setResumeAuditResult(data);
           }
         } else {
           setAuditError(`Audit request failed (${res.status})`);
@@ -428,13 +610,15 @@ export default function Page() {
   };
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(text);
+    const activeText = studio === 'content' ? text : resumeText;
+    navigator.clipboard.writeText(activeText);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
 
-  const isOverXLimit = mode === 'x' && text.length > 280;
-  const selectedSentence = selectedSentenceIndex !== null ? activeAnalysis.sentences[selectedSentenceIndex] : null;
+  const activeText = studio === 'content' ? text : resumeText;
+  const isOverXLimit = studio === 'content' && mode === 'x' && text.length > 280;
+  const selectedSentence = selectedSentenceIndex !== null ? activeSentences[selectedSentenceIndex] : null;
   const editorTypography = `${FONT_CLASS[editorFont]} ${SIZE_CLASS[fontSize]}`;
 
   return (
@@ -442,38 +626,66 @@ export default function Page() {
       <div className="max-w-7xl mx-auto px-4 py-4 flex flex-col min-h-screen lg:h-full">
         {/* Header */}
         <header className="shrink-0 flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-[var(--border)]">
-          <div className="flex items-center gap-6">
+          <div className="flex items-center gap-4">
             <span className="font-display text-2xl tracking-wider uppercase text-[var(--fg)]">
               CopyCraft
             </span>
+
+            {/* Top-Level Studio Switch */}
             <nav className="flex gap-1 bg-[var(--muted)] p-0.5 rounded border border-[var(--border)]">
-              {(['x', 'blog', 'pitch'] as WritingMode[]).map((m) => (
+              {(['content', 'jobs'] as StudioMode[]).map((s) => (
                 <button
-                  key={m}
-                  onClick={() => setMode(m)}
+                  key={s}
+                  onClick={() => {
+                    setStudio(s);
+                    setSelectedSentenceIndex(null);
+                    setAuditError(null);
+                  }}
                   className={`px-3 py-1 rounded font-display text-xs uppercase tracking-wider transition ${
-                    mode === m
+                    studio === s
                       ? 'bg-[var(--tab-active)] text-[var(--tab-active-fg)] shadow-sm'
                       : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'
                   }`}
                 >
-                  {m === 'x' ? 'X Post' : m === 'blog' ? 'Blog' : 'Pitch'}
+                  {s === 'content' ? 'Content' : 'Job Hunt'}
                 </button>
               ))}
             </nav>
+
+            {studio === 'content' && (
+              <nav className="flex gap-1 bg-[var(--muted)] p-0.5 rounded border border-[var(--border)]">
+                {(['x', 'blog', 'pitch'] as WritingMode[]).map((m) => (
+                  <button
+                    key={m}
+                    onClick={() => setMode(m)}
+                    className={`px-3 py-1 rounded font-display text-xs uppercase tracking-wider transition ${
+                      mode === m
+                        ? 'bg-[var(--tab-active)] text-[var(--tab-active-fg)] shadow-sm'
+                        : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'
+                    }`}
+                  >
+                    {m === 'x' ? 'X Post' : m === 'blog' ? 'Blog' : 'Pitch'}
+                  </button>
+                ))}
+              </nav>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
             <button
               onClick={handleAudit}
-              disabled={isAuditing || !text.trim()}
+              disabled={isAuditing || !activeText.trim()}
               className="px-4 py-1.5 font-display text-xs tracking-wider uppercase rounded bg-[var(--accent-bg)] text-[var(--accent-fg)] hover:opacity-90 transition disabled:opacity-50"
             >
-              {isAuditing ? 'Auditing...' : 'Run Coach Audit'}
+              {isAuditing
+                ? 'Auditing...'
+                : studio === 'content'
+                ? 'Run Coach Audit'
+                : 'Run Resume Audit'}
             </button>
             <button
               onClick={handleListen}
-              disabled={!text.trim()}
+              disabled={!activeText.trim()}
               className={`px-3.5 py-1.5 font-display text-xs tracking-wider uppercase border rounded transition disabled:opacity-50 ${
                 isSpeaking
                   ? 'border-emerald-500 text-emerald-500'
@@ -504,16 +716,182 @@ export default function Page() {
           </div>
         )}
 
-        {/* 3-Pane Workspace: each pane independently scrollable */}
+        {/* 3-Pane Workspace */}
         <main className="grid grid-cols-1 lg:grid-cols-12 gap-5 flex-1 min-h-0 py-4">
-          {/* Left Pane: Settings */}
-          <aside className="lg:col-span-3 lg:h-full lg:overflow-y-auto min-h-0 pr-1">
+          {/* Left Pane: Job Hunt Profile/Jobs OR Settings */}
+          <aside className="lg:col-span-3 lg:h-full lg:overflow-y-auto min-h-0 pr-1 space-y-4">
+            {studio === 'jobs' && (
+              <>
+                {/* Master Profile */}
+                <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
+                  <div className="font-display text-lg tracking-wider uppercase text-[var(--fg)] border-b border-[var(--border)] pb-2">
+                    Master Profile
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="font-display text-xs uppercase tracking-wider text-[var(--fg-muted)]">
+                      Your Skills
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="React, TypeScript, Next.js, LLM..."
+                      value={skillsInput}
+                      onChange={(e) => updateSkills(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-[var(--border)] bg-[var(--input-bg)] text-[var(--fg)] rounded text-xs focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      onClick={saveAsMaster}
+                      disabled={!resumeText.trim()}
+                      className="px-2.5 py-1 rounded font-display text-xs uppercase tracking-wider border border-[var(--border)] bg-[var(--muted)] text-[var(--fg)] disabled:opacity-40"
+                    >
+                      Save Master
+                    </button>
+                    <button
+                      onClick={resetToMaster}
+                      disabled={!masterResume}
+                      className="px-2.5 py-1 rounded font-display text-xs uppercase tracking-wider border border-[var(--border)] bg-[var(--muted)] text-[var(--fg)] disabled:opacity-40"
+                    >
+                      Load Master
+                    </button>
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-2.5 py-1 rounded font-display text-xs uppercase tracking-wider border border-[var(--border)] bg-[var(--muted)] text-[var(--fg)]"
+                    >
+                      Upload .md/.txt
+                    </button>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".txt,.md"
+                      onChange={handleResumeUpload}
+                      className="hidden"
+                    />
+                  </div>
+                </div>
+
+                {/* Jobs of Interest */}
+                <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
+                  <div className="flex items-center justify-between border-b border-[var(--border)] pb-2">
+                    <span className="font-display text-lg tracking-wider uppercase text-[var(--fg)]">
+                      Jobs
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        onClick={fetchJobFeed}
+                        disabled={isFetchingJobs}
+                        className="px-2 py-0.5 rounded font-display text-xs uppercase tracking-wider border border-[var(--border)] bg-[var(--muted)] text-[var(--fg)] disabled:opacity-50"
+                      >
+                        {isFetchingJobs ? 'Fetching...' : 'Fetch Feed'}
+                      </button>
+                      <button
+                        onClick={() => setShowAddJob(!showAddJob)}
+                        className="px-2 py-0.5 rounded font-display text-xs uppercase tracking-wider bg-[var(--accent-bg)] text-[var(--accent-fg)]"
+                      >
+                        {showAddJob ? 'Cancel' : '+ Add JD'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {showAddJob && (
+                    <div className="space-y-2 p-2.5 rounded border border-[var(--border)] bg-[var(--muted)]">
+                      <input
+                        type="text"
+                        placeholder="Role title"
+                        value={newJobTitle}
+                        onChange={(e) => setNewJobTitle(e.target.value)}
+                        className="w-full px-2 py-1 border border-[var(--border)] bg-[var(--input-bg)] text-[var(--fg)] rounded text-xs focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Company"
+                        value={newJobCompany}
+                        onChange={(e) => setNewJobCompany(e.target.value)}
+                        className="w-full px-2 py-1 border border-[var(--border)] bg-[var(--input-bg)] text-[var(--fg)] rounded text-xs focus:outline-none"
+                      />
+                      <textarea
+                        placeholder="Paste Job Description..."
+                        value={newJobJd}
+                        onChange={(e) => setNewJobJd(e.target.value)}
+                        rows={4}
+                        className="w-full px-2 py-1 border border-[var(--border)] bg-[var(--input-bg)] text-[var(--fg)] rounded text-xs resize-none focus:outline-none"
+                      />
+                      <button
+                        onClick={addCustomJob}
+                        disabled={!newJobTitle.trim() || !newJobJd.trim()}
+                        className="w-full py-1 rounded font-display text-xs uppercase tracking-wider bg-[var(--accent-bg)] text-[var(--accent-fg)] disabled:opacity-40"
+                      >
+                        Save Job
+                      </button>
+                    </div>
+                  )}
+
+                  {allJobs.length === 0 ? (
+                    <p className="text-xs text-[var(--fg-muted)]">
+                      Add a JD or click Fetch Feed to list matching roles.
+                    </p>
+                  ) : (
+                    <ul className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                      {allJobs.map((job) => {
+                        const isSelected = selectedJobId === job.id;
+                        return (
+                          <li
+                            key={job.id}
+                            onClick={() => setSelectedJobId(job.id)}
+                            className={`p-2 rounded border cursor-pointer transition text-xs ${
+                              isSelected
+                                ? 'border-[var(--fg)] bg-[var(--muted)]'
+                                : 'border-[var(--border)] hover:bg-[var(--muted)]'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="font-medium text-[var(--fg)] leading-tight">
+                                {job.title}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {skillsList.length > 0 && (
+                                  <span
+                                    className={`font-mono text-[11px] font-bold ${
+                                      job.matchPercent >= 40
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-[var(--fg-muted)]'
+                                    }`}
+                                  >
+                                    {job.matchPercent}%
+                                  </span>
+                                )}
+                                {job.source === 'saved' && (
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      deleteSavedJob(job.id);
+                                    }}
+                                    className="text-[var(--fg-muted)] hover:text-red-500"
+                                  >
+                                    &times;
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-[11px] text-[var(--fg-muted)] mt-0.5 flex justify-between">
+                              <span>{job.company}</span>
+                              <span className="uppercase">{job.source}</span>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* Shared Settings */}
             <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-4">
               <div className="font-display text-lg tracking-wider uppercase text-[var(--fg)] border-b border-[var(--border)] pb-2">
                 Settings
               </div>
 
-              {/* Theme */}
               <div className="space-y-1.5">
                 <div className="font-display text-xs uppercase tracking-wider text-[var(--fg-muted)]">
                   Theme
@@ -535,7 +913,6 @@ export default function Page() {
                 </div>
               </div>
 
-              {/* Editor Font */}
               <div className="space-y-1.5">
                 <div className="font-display text-xs uppercase tracking-wider text-[var(--fg-muted)]">
                   Editor Font
@@ -557,7 +934,6 @@ export default function Page() {
                 </div>
               </div>
 
-              {/* Font Size */}
               <div className="space-y-1.5">
                 <div className="font-display text-xs uppercase tracking-wider text-[var(--fg-muted)]">
                   Font Size
@@ -579,7 +955,6 @@ export default function Page() {
                 </div>
               </div>
 
-              {/* Background Grid */}
               <div className="flex items-center justify-between pt-1">
                 <span className="font-display text-xs uppercase tracking-wider text-[var(--fg-muted)]">
                   Bg Grid
@@ -592,7 +967,6 @@ export default function Page() {
                 </button>
               </div>
 
-              {/* API Key & Model */}
               <div className="space-y-2 pt-2 border-t border-[var(--border)]">
                 <div className="font-display text-xs uppercase tracking-wider text-[var(--fg-muted)]">
                   API Key (Groq / Gemini)
@@ -626,50 +1000,113 @@ export default function Page() {
           {/* Center Pane: Canvas */}
           <section className="lg:col-span-5 lg:h-full min-h-0 flex flex-col space-y-3">
             <div className="shrink-0 flex items-center justify-between pb-1 text-xs text-[var(--fg-muted)]">
-              <div className="flex bg-[var(--muted)] p-0.5 rounded border border-[var(--border)]">
-                <button
-                  onClick={() => setView('draft')}
-                  className={`px-3 py-1 rounded font-display tracking-wider uppercase text-xs transition ${
-                    view === 'draft'
-                      ? 'bg-[var(--tab-active)] font-medium text-[var(--tab-active-fg)] shadow-sm'
-                      : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'
-                  }`}
-                >
-                  Edit Draft
-                </button>
-                <button
-                  onClick={() => setView('story')}
-                  className={`px-3 py-1 rounded font-display tracking-wider uppercase text-xs transition flex items-center gap-1.5 ${
-                    view === 'story'
-                      ? 'bg-[var(--tab-active)] font-medium text-[var(--tab-active-fg)] shadow-sm'
-                      : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'
-                  }`}
-                >
-                  <span>Story Flow</span>
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                </button>
-              </div>
+              {studio === 'content' ? (
+                <div className="flex bg-[var(--muted)] p-0.5 rounded border border-[var(--border)]">
+                  <button
+                    onClick={() => setView('draft')}
+                    className={`px-3 py-1 rounded font-display tracking-wider uppercase text-xs transition ${
+                      view === 'draft'
+                        ? 'bg-[var(--tab-active)] font-medium text-[var(--tab-active-fg)] shadow-sm'
+                        : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'
+                    }`}
+                  >
+                    Edit Draft
+                  </button>
+                  <button
+                    onClick={() => setView('story')}
+                    className={`px-3 py-1 rounded font-display tracking-wider uppercase text-xs transition flex items-center gap-1.5 ${
+                      view === 'story'
+                        ? 'bg-[var(--tab-active)] font-medium text-[var(--tab-active-fg)] shadow-sm'
+                        : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'
+                    }`}
+                  >
+                    <span>Story Flow</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex bg-[var(--muted)] p-0.5 rounded border border-[var(--border)]">
+                  {(['resume', 'story', 'jd'] as const).map((t) => (
+                    <button
+                      key={t}
+                      onClick={() => setJobView(t)}
+                      className={`px-3 py-1 rounded font-display tracking-wider uppercase text-xs transition ${
+                        jobView === t
+                          ? 'bg-[var(--tab-active)] font-medium text-[var(--tab-active-fg)] shadow-sm'
+                          : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'
+                      }`}
+                    >
+                      {t === 'resume' ? 'Edit Resume' : t === 'story' ? 'Story Flow' : 'Target JD'}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <div className="flex items-center gap-2.5 font-display uppercase tracking-wider text-xs">
                 <span className={isOverXLimit ? 'text-red-500 font-bold' : ''}>
-                  {text.length}{mode === 'x' ? ' / 280' : ' chars'}
+                  {activeText.length}
+                  {studio === 'content' && mode === 'x' ? ' / 280' : ' chars'}
                 </span>
                 <span>
-                  {activeAnalysis.wordCount}w (${activeAnalysis.wordCount * 10})
+                  {(studio === 'content' ? activeContentAnalysis.wordCount : activeResumeAnalysis.wordCount)}w
+                  {studio === 'content' ? ` ($${activeContentAnalysis.wordCount * 10})` : ''}
                 </span>
-                {activeAnalysis.readingGrade > 0 && (
-                  <span className={activeAnalysis.readingGrade > 10 ? 'text-amber-500' : ''}>
-                    Grade {activeAnalysis.readingGrade}
+                {(studio === 'content' ? activeContentAnalysis.readingGrade : activeResumeAnalysis.readingGrade) > 0 && (
+                  <span
+                    className={
+                      (studio === 'content' ? activeContentAnalysis.readingGrade : activeResumeAnalysis.readingGrade) > 10
+                        ? 'text-amber-500'
+                        : ''
+                    }
+                  >
+                    Grade {studio === 'content' ? activeContentAnalysis.readingGrade : activeResumeAnalysis.readingGrade}
                   </span>
                 )}
               </div>
             </div>
 
-            {view === 'draft' ? (
+            {studio === 'jobs' && jobView === 'jd' ? (
+              <div className="flex-1 min-h-0 flex flex-col space-y-2">
+                {selectedJob ? (
+                  <>
+                    <div className="shrink-0 flex items-center justify-between text-xs px-1">
+                      <span className="font-medium text-[var(--fg)]">
+                        {selectedJob.title} — {selectedJob.company}
+                      </span>
+                      {selectedJob.url && (
+                        <a
+                          href={selectedJob.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline text-[var(--fg-muted)] hover:text-[var(--fg)]"
+                        >
+                          Open Posting
+                        </a>
+                      )}
+                    </div>
+                    <textarea
+                      value={selectedJob.jd}
+                      onChange={(e) => updateSelectedJobJd(e.target.value)}
+                      className={`flex-1 min-h-[300px] lg:min-h-0 w-full p-4 border border-[var(--border)] rounded bg-[var(--card)] text-[var(--fg)] leading-relaxed resize-none focus:outline-none overflow-y-auto ${editorTypography}`}
+                    />
+                  </>
+                ) : (
+                  <div className="flex-1 flex items-center justify-center border border-[var(--border)] rounded bg-[var(--card)] text-xs text-[var(--fg-muted)]">
+                    Select or add a job in the left pane to view its JD.
+                  </div>
+                )}
+              </div>
+            ) : (studio === 'content' ? view === 'draft' : jobView === 'resume') ? (
               <textarea
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                placeholder="Write raw draft here..."
+                value={activeText}
+                onChange={(e) =>
+                  studio === 'content' ? setText(e.target.value) : updateResumeText(e.target.value)
+                }
+                placeholder={
+                  studio === 'content'
+                    ? 'Write raw draft here...'
+                    : 'Paste your Master Resume or raw experience notes here...'
+                }
                 className={`flex-1 min-h-[300px] lg:min-h-0 w-full p-4 border border-[var(--border)] rounded bg-[var(--card)] text-[var(--fg)] leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-neutral-400 overflow-y-auto ${editorTypography}`}
               />
             ) : (
@@ -677,13 +1114,13 @@ export default function Page() {
                 <div
                   className={`flex-1 min-h-[260px] lg:min-h-0 overflow-y-auto w-full p-4 border border-[var(--border)] rounded bg-[var(--card)] leading-relaxed ${editorTypography}`}
                 >
-                  {activeAnalysis.sentences.length === 0 ? (
+                  {activeSentences.length === 0 ? (
                     <p className="text-[var(--fg-muted)] font-display uppercase tracking-wider">
-                      Write text in Edit Draft to view story flow.
+                      Write text first to view story flow.
                     </p>
                   ) : (
                     <p className="inline leading-relaxed">
-                      {activeAnalysis.sentences.map((s, idx) => {
+                      {activeSentences.map((s, idx) => {
                         const color = sentenceColors[idx] || { textColor: 'text-[var(--fg-muted)]', hex: '#9ca3af' };
                         return (
                           <span
@@ -734,108 +1171,253 @@ export default function Page() {
             )}
           </section>
 
-          {/* Right Pane: Pre-Publish Checklist, Cadence Rhythm Graph, Ask Yourself This */}
+          {/* Right Pane: Content Coaching OR Job Hunt Coaching */}
           <section className="lg:col-span-4 lg:h-full lg:overflow-y-auto min-h-0 flex flex-col space-y-4 pr-1">
-            {/* Pre-Publish Checklist */}
-            <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
-              <div className="font-display text-lg tracking-wider uppercase text-[var(--fg)] border-b border-[var(--border)] pb-2">
-                Pre-Publish Checklist
-              </div>
-              <ul className="space-y-2 text-sm">
-                {[
-                  { key: 'strongHook', label: 'Hook punchiness' },
-                  { key: 'clearOutcome', label: 'Clear outcome ("So What?")' },
-                  { key: 'tensionPivot', label: 'Tension / Conflict beat' },
-                  { key: 'concreteProof', label: 'Concrete proof (Deaf & Mute)' },
-                  { key: 'conciseWords', label: 'No $10-word copy leaks' },
-                  { key: 'variedCadence', label: 'Varied sentence cadence' },
-                  ...(mode === 'pitch'
-                    ? [
-                        { key: 'giveBeforeAsk', label: 'Give before ask (Upfront work)' },
-                        { key: 'hasUrgency', label: 'Priority / Cost of inaction' },
-                        { key: 'hasCta', label: 'Clear CTA (Who/What/How)' }
-                      ]
-                    : [])
-                ].map(({ key, label }) => {
-                  const passed = activeAnalysis.checklist[key as keyof typeof activeAnalysis.checklist];
-                  return (
-                    <li key={key} className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <span className={`text-xs font-mono font-bold ${passed ? 'text-emerald-600 dark:text-emerald-500' : 'text-[var(--fg-muted)]'}`}>
-                          {passed ? '[x]' : '[ ]'}
-                        </span>
-                        <span className={passed ? 'text-[var(--fg)] font-medium' : 'text-[var(--fg-muted)]'}>
-                          {label}
-                        </span>
-                      </div>
-                      {key === 'clearOutcome' && !passed && text.trim() && (
+            {studio === 'content' ? (
+              <>
+                <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
+                  <div className="font-display text-lg tracking-wider uppercase text-[var(--fg)] border-b border-[var(--border)] pb-2">
+                    Pre-Publish Checklist
+                  </div>
+                  <ul className="space-y-2 text-sm">
+                    {[
+                      { key: 'strongHook', label: 'Hook punchiness' },
+                      { key: 'clearOutcome', label: 'Clear outcome ("So What?")' },
+                      { key: 'tensionPivot', label: 'Tension / Conflict beat' },
+                      { key: 'concreteProof', label: 'Concrete proof (Deaf & Mute)' },
+                      { key: 'conciseWords', label: 'No $10-word copy leaks' },
+                      { key: 'variedCadence', label: 'Varied sentence cadence' },
+                      ...(mode === 'pitch'
+                        ? [
+                            { key: 'giveBeforeAsk', label: 'Give before ask (Upfront work)' },
+                            { key: 'hasUrgency', label: 'Priority / Cost of inaction' },
+                            { key: 'hasCta', label: 'Clear CTA (Who/What/How)' }
+                          ]
+                        : [])
+                    ].map(({ key, label }) => {
+                      const passed = activeContentAnalysis.checklist[key as keyof typeof activeContentAnalysis.checklist];
+                      return (
+                        <li key={key} className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <span className={`text-xs font-mono font-bold ${passed ? 'text-emerald-600 dark:text-emerald-500' : 'text-[var(--fg-muted)]'}`}>
+                              {passed ? '[x]' : '[ ]'}
+                            </span>
+                            <span className={passed ? 'text-[var(--fg)] font-medium' : 'text-[var(--fg-muted)]'}>
+                              {label}
+                            </span>
+                          </div>
+                          {key === 'clearOutcome' && !passed && text.trim() && (
+                            <button
+                              onClick={handleSoWhatDrill}
+                              disabled={isDrilling}
+                              className="font-display text-[11px] tracking-wider uppercase text-amber-600 dark:text-amber-500 hover:underline disabled:opacity-50"
+                            >
+                              {isDrilling ? 'Drilling...' : 'So What? Drill'}
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+
+                <CadenceLineGraph
+                  sentences={activeSentences}
+                  sentenceColors={sentenceColors}
+                  selectedIndex={selectedSentenceIndex}
+                  onSelect={(idx) => setSelectedSentenceIndex(idx)}
+                />
+
+                <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
+                  <div className="font-display text-lg tracking-wider uppercase text-[var(--fg)] border-b border-[var(--border)] pb-2 flex items-center justify-between">
+                    <span>Ask Yourself This</span>
+                    <div className="flex items-center gap-3">
+                      {text.trim() && (
                         <button
                           onClick={handleSoWhatDrill}
                           disabled={isDrilling}
-                          className="font-display text-[11px] tracking-wider uppercase text-amber-600 dark:text-amber-500 hover:underline disabled:opacity-50"
+                          className="font-display text-xs tracking-wider uppercase text-[var(--fg-muted)] hover:text-[var(--fg)] disabled:opacity-50"
                         >
                           {isDrilling ? 'Drilling...' : 'So What? Drill'}
                         </button>
                       )}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-
-            {/* Cadence Rhythm Graph */}
-            <CadenceLineGraph
-              sentences={activeAnalysis.sentences}
-              sentenceColors={sentenceColors}
-              selectedIndex={selectedSentenceIndex}
-              onSelect={(idx) => setSelectedSentenceIndex(idx)}
-            />
-
-            {/* Ask Yourself This */}
-            <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
-              <div className="font-display text-lg tracking-wider uppercase text-[var(--fg)] border-b border-[var(--border)] pb-2 flex items-center justify-between">
-                <span>Ask Yourself This</span>
-                <div className="flex items-center gap-3">
-                  {text.trim() && (
-                    <button
-                      onClick={handleSoWhatDrill}
-                      disabled={isDrilling}
-                      className="font-display text-xs tracking-wider uppercase text-[var(--fg-muted)] hover:text-[var(--fg)] disabled:opacity-50"
-                    >
-                      {isDrilling ? 'Drilling...' : 'So What? Drill'}
-                    </button>
+                      {auditResult && (
+                        <span className="font-display text-xs text-emerald-500 tracking-wider lowercase">
+                          active
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {soWhatChain && soWhatChain.length > 0 && (
+                    <ul className="space-y-1.5 p-3 text-xs rounded border border-amber-500/30 bg-amber-500/5 text-[var(--fg)]">
+                      {soWhatChain.map((step, i) => (
+                        <li key={i} className={i === soWhatChain.length - 1 ? 'font-medium text-amber-600 dark:text-amber-500' : ''}>
+                          {step}
+                        </li>
+                      ))}
+                    </ul>
                   )}
-                  {auditResult && (
-                    <span className="font-display text-xs text-emerald-500 tracking-wider lowercase">
-                      active
-                    </span>
+                  {activeContentAnalysis.coachingChallenges.length === 0 ? (
+                    <p className="text-xs text-[var(--fg-muted)]">All checks pass. Ready to ship.</p>
+                  ) : (
+                    <ul className="space-y-2.5">
+                      {activeContentAnalysis.coachingChallenges.map((challenge, i) => (
+                        <li
+                          key={i}
+                          className="p-3 text-xs leading-relaxed rounded border border-[var(--border)] text-[var(--fg)] bg-[var(--muted)]"
+                        >
+                          {challenge}
+                        </li>
+                      ))}
+                    </ul>
                   )}
                 </div>
-              </div>
-              {soWhatChain && soWhatChain.length > 0 && (
-                <ul className="space-y-1.5 p-3 text-xs rounded border border-amber-500/30 bg-amber-500/5 text-[var(--fg)]">
-                  {soWhatChain.map((step, i) => (
-                    <li key={i} className={i === soWhatChain.length - 1 ? 'font-medium text-amber-600 dark:text-amber-500' : ''}>
-                      {step}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {activeAnalysis.coachingChallenges.length === 0 ? (
-                <p className="text-xs text-[var(--fg-muted)]">All checks pass. Ready to ship.</p>
-              ) : (
-                <ul className="space-y-2.5">
-                  {activeAnalysis.coachingChallenges.map((challenge, i) => (
-                    <li
-                      key={i}
-                      className="p-3 text-xs leading-relaxed rounded border border-[var(--border)] text-[var(--fg)] bg-[var(--muted)]"
+              </>
+            ) : (
+              <>
+                {/* 2-Stage Resume Checklist */}
+                <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
+                  <div className="font-display text-lg tracking-wider uppercase text-[var(--fg)] border-b border-[var(--border)] pb-2">
+                    2-Stage Resume Checklist
+                  </div>
+                  <ul className="space-y-2 text-sm">
+                    {[
+                      { key: 'atsReadableHeaders', label: 'ATS Headers (Experience > Edu)' },
+                      { key: 'sweetSpotFit', label: 'JD Fit Sweet Spot (40–79%)' },
+                      { key: 'noAiSlop', label: 'Zero AI Clichés / Interview Test' },
+                      { key: 'quantifiedImpact', label: 'Quantified Impact (Metrics / XYZ)' },
+                      { key: 'proofOfAiSkills', label: 'Proof of AI Skills + Link' },
+                      { key: 'variedCadence', label: 'Varied Spoken Cadence' }
+                    ].map(({ key, label }) => {
+                      const passed = activeResumeAnalysis.checklist[key as keyof typeof activeResumeAnalysis.checklist];
+                      return (
+                        <li key={key} className="flex items-center gap-2.5">
+                          <span className={`text-xs font-mono font-bold ${passed ? 'text-emerald-600 dark:text-emerald-500' : 'text-[var(--fg-muted)]'}`}>
+                            {passed ? '[x]' : '[ ]'}
+                          </span>
+                          <span className={passed ? 'text-[var(--fg)] font-medium' : 'text-[var(--fg-muted)]'}>
+                            {label}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+
+                {/* JD Fit & Keywords */}
+                <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
+                  <div className="flex items-center justify-between border-b border-[var(--border)] pb-2">
+                    <span className="font-display text-lg tracking-wider uppercase text-[var(--fg)]">
+                      JD Keyword Fit
+                    </span>
+                    <span
+                      className={`font-mono text-xs font-bold ${
+                        activeResumeAnalysis.keywordCoveragePercent >= 80
+                          ? 'text-amber-500'
+                          : activeResumeAnalysis.keywordCoveragePercent >= 40
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-[var(--fg-muted)]'
+                      }`}
                     >
-                      {challenge}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+                      {activeResumeAnalysis.keywordCoveragePercent}%
+                      {activeResumeAnalysis.keywordCoveragePercent >= 80 ? ' (Stuffing risk)' : ''}
+                    </span>
+                  </div>
+
+                  {!selectedJob?.jd ? (
+                    <p className="text-xs text-[var(--fg-muted)]">Select or add a job JD in the left pane to score keyword fit.</p>
+                  ) : (
+                    <div className="space-y-2 text-xs">
+                      {activeResumeAnalysis.matchedKeywords.length > 0 && (
+                        <div>
+                          <span className="text-[var(--fg-muted)]">Matched: </span>
+                          <span className="text-emerald-600 dark:text-emerald-400">
+                            {activeResumeAnalysis.matchedKeywords.join(', ')}
+                          </span>
+                        </div>
+                      )}
+                      {activeResumeAnalysis.missingKeywords.length > 0 && (
+                        <div>
+                          <span className="text-[var(--fg-muted)]">Missing: </span>
+                          <span className="text-amber-600 dark:text-amber-400">
+                            {activeResumeAnalysis.missingKeywords.slice(0, 10).join(', ')}
+                          </span>
+                        </div>
+                      )}
+                      {activeResumeAnalysis.employerProblems.length > 0 && (
+                        <div className="pt-1 border-t border-[var(--border)] space-y-1">
+                          <div className="font-display uppercase tracking-wider text-[11px] text-[var(--fg-muted)]">
+                            Problems They Need Solved
+                          </div>
+                          {activeResumeAnalysis.employerProblems.map((p, i) => (
+                            <div key={i} className="text-[var(--fg)]">• {p}</div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <CadenceLineGraph
+                  sentences={activeSentences}
+                  sentenceColors={sentenceColors}
+                  selectedIndex={selectedSentenceIndex}
+                  onSelect={(idx) => setSelectedSentenceIndex(idx)}
+                />
+
+                {/* Ask Yourself This / XYZ Coach */}
+                <div className="p-4 border border-[var(--border)] rounded bg-[var(--card)] space-y-3">
+                  <div className="font-display text-lg tracking-wider uppercase text-[var(--fg)] border-b border-[var(--border)] pb-2 flex items-center justify-between">
+                    <span>Ask Yourself This</span>
+                    {resumeAuditResult && (
+                      <span className="font-display text-xs text-emerald-500 tracking-wider lowercase">
+                        active
+                      </span>
+                    )}
+                  </div>
+
+                  {activeResumeAnalysis.metricQuestions.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="font-display text-xs uppercase tracking-wider text-[var(--fg-muted)]">
+                        Metric Discovery
+                      </div>
+                      {activeResumeAnalysis.metricQuestions.map((q, i) => (
+                        <div key={i} className="p-2.5 text-xs rounded border border-[var(--border)] bg-[var(--muted)] text-[var(--fg)]">
+                          {q}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {activeResumeAnalysis.xyzSuggestions.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="font-display text-xs uppercase tracking-wider text-[var(--fg-muted)]">
+                        Fact-Preserving XYZ Tightenings
+                      </div>
+                      {activeResumeAnalysis.xyzSuggestions.map((item, i) => (
+                        <div key={i} className="p-2.5 text-xs rounded border border-[var(--border)] bg-[var(--muted)] space-y-1">
+                          <div className="text-[var(--fg-muted)] line-through">{item.original}</div>
+                          <div className="text-[var(--fg)] font-medium">{item.xyz}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {activeResumeAnalysis.coachingChallenges.length > 0 && (
+                    <ul className="space-y-2">
+                      {activeResumeAnalysis.coachingChallenges.map((challenge, i) => (
+                        <li
+                          key={i}
+                          className="p-3 text-xs leading-relaxed rounded border border-[var(--border)] text-[var(--fg)] bg-[var(--muted)]"
+                        >
+                          {challenge}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </>
+            )}
           </section>
         </main>
       </div>

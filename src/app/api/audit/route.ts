@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { analyzeLocally } from '@/lib/heuristics';
-import { AnalysisResult } from '@/lib/types';
+import { analyzeResumeLocally } from '@/lib/jobHeuristics';
+import { AnalysisResult, ResumeAnalysisResult } from '@/lib/types';
 
 export const runtime = 'edge';
 
@@ -17,6 +18,26 @@ Return a strict JSON object with:
 
 const SO_WHAT_PROMPT = `Extract the main feature or claim from the draft and run the "So What?" drill 4 levels deep until you hit the core emotional or business outcome (Save time, Make money, Reduce risk).
 Return strict JSON: { "so_what_chain": ["Feature: ...", "So what? ...", "So what? ...", "Core Outcome: ..."] }`;
+
+const RESUME_PROMPT = `You are a strict résumé coach following Jeff Su's 5 New Rules for the AI Era.
+NEVER fabricate facts, numbers, or experience. NEVER over-stuff keywords (40-59% JD fit is optimal; >80% hurts).
+Analyze the candidate's Résumé against the Target Job Description and return strict JSON:
+{
+  "employer_problems": ["1-3 core problems the employer needs solved from the JD"],
+  "checklist": {
+    "ats_readable_headers": boolean,
+    "sweet_spot_fit": boolean,
+    "no_ai_slop": boolean,
+    "quantified_impact": boolean,
+    "proof_of_ai_skills": boolean,
+    "varied_cadence": boolean
+  },
+  "metric_questions": ["1-3 clarifying questions to help the candidate uncover non-revenue metrics (time saved, speed, volume, accuracy) for weak bullets"],
+  "xyz_suggestions": [
+    { "original": "exact weak bullet from resume", "xyz": "Tightened using Google XYZ (Accomplished X, as measured by Y, by doing Z) using ONLY facts present—use [X metric] placeholder if number is missing" }
+  ],
+  "coaching_challenges": ["1-3 direct coaching challenges (flag AI clichés like 'spearheaded'/'results-driven', Interview Test naturalness, or missing AI proof)"]
+}`;
 
 async function callLLM(
   groqKey: string | undefined,
@@ -113,7 +134,53 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'so_what') {
-      const llm = await callLLM(groqKey, geminiKey, chosenModel, SO_WHAT_PROMPT, `Draft:\n${text}`);
+      if (action === 'resume_audit') {
+      const jd: string = body.jd || '';
+      const skills: string[] = Array.isArray(body.skills) ? body.skills : [];
+      const localResume: ResumeAnalysisResult = analyzeResumeLocally(text, jd, skills);
+
+      if (!text.trim()) {
+        return NextResponse.json({ ...localResume, source: 'local' });
+      }
+
+      const llm = await callLLM(
+        groqKey,
+        geminiKey,
+        chosenModel,
+        RESUME_PROMPT,
+        `Target JD:\n${jd || '(No JD selected)'}\n\nCandidate Skills: ${skills.join(', ')}\n\nCandidate Résumé:\n${text}`
+      );
+
+      if (llm.error) {
+        return NextResponse.json({ ...localResume, source: 'local', apiError: llm.error });
+      }
+
+      if (llm.parsed) {
+        const c = llm.parsed.checklist || {};
+        return NextResponse.json({
+          ...localResume,
+          employerProblems: llm.parsed.employer_problems || [],
+          metricQuestions: llm.parsed.metric_questions || [],
+          xyzSuggestions: llm.parsed.xyz_suggestions || [],
+          coachingChallenges: llm.parsed.coaching_challenges?.length
+            ? llm.parsed.coaching_challenges
+            : localResume.coachingChallenges,
+          checklist: {
+            atsReadableHeaders: typeof c.ats_readable_headers === 'boolean' ? c.ats_readable_headers : localResume.checklist.atsReadableHeaders,
+            sweetSpotFit: typeof c.sweet_spot_fit === 'boolean' ? c.sweet_spot_fit : localResume.checklist.sweetSpotFit,
+            noAiSlop: typeof c.no_ai_slop === 'boolean' ? c.no_ai_slop : localResume.checklist.noAiSlop,
+            quantifiedImpact: typeof c.quantified_impact === 'boolean' ? c.quantified_impact : localResume.checklist.quantifiedImpact,
+            proofOfAiSkills: typeof c.proof_of_ai_skills === 'boolean' ? c.proof_of_ai_skills : localResume.checklist.proofOfAiSkills,
+            variedCadence: typeof c.varied_cadence === 'boolean' ? c.varied_cadence : localResume.checklist.variedCadence
+          },
+          source: llm.source
+        });
+      }
+
+      return NextResponse.json({ ...localResume, source: 'local' });
+    }
+
+    const llm = await callLLM(groqKey, geminiKey, chosenModel, SO_WHAT_PROMPT, `Draft:\n${text}`);
       if (llm.error) {
         return NextResponse.json({ apiError: llm.error });
       }
@@ -131,6 +198,52 @@ export async function POST(req: NextRequest) {
         ],
         source: 'local'
       });
+    }
+
+    if (action === 'resume_audit') {
+      const jd: string = body.jd || '';
+      const skills: string[] = Array.isArray(body.skills) ? body.skills : [];
+      const localResume: ResumeAnalysisResult = analyzeResumeLocally(text, jd, skills);
+
+      if (!text.trim()) {
+        return NextResponse.json({ ...localResume, source: 'local' });
+      }
+
+      const llm = await callLLM(
+        groqKey,
+        geminiKey,
+        chosenModel,
+        RESUME_PROMPT,
+        `Target JD:\n${jd || '(No JD selected)'}\n\nCandidate Skills: ${skills.join(', ')}\n\nCandidate Résumé:\n${text}`
+      );
+
+      if (llm.error) {
+        return NextResponse.json({ ...localResume, source: 'local', apiError: llm.error });
+      }
+
+      if (llm.parsed) {
+        const c = llm.parsed.checklist || {};
+        return NextResponse.json({
+          ...localResume,
+          employerProblems: llm.parsed.employer_problems || [],
+          metricQuestions: llm.parsed.metric_questions || [],
+          xyzSuggestions: llm.parsed.xyz_suggestions || [],
+          coachingChallenges: llm.parsed.coaching_challenges?.length
+            ? llm.parsed.coaching_challenges
+            : localResume.coachingChallenges,
+          checklist: {
+            atsReadableHeaders: typeof c.ats_readable_headers === 'boolean' ? c.ats_readable_headers : localResume.checklist.atsReadableHeaders,
+            sweetSpotFit: typeof c.sweet_spot_fit === 'boolean' ? c.sweet_spot_fit : localResume.checklist.sweetSpotFit,
+            noAiSlop: typeof c.no_ai_slop === 'boolean' ? c.no_ai_slop : localResume.checklist.noAiSlop,
+            quantifiedImpact: typeof c.quantified_impact === 'boolean' ? c.quantified_impact : localResume.checklist.quantifiedImpact,
+            proofOfAiSkills: typeof c.proof_of_ai_skills === 'boolean' ? c.proof_of_ai_skills : localResume.checklist.proofOfAiSkills,
+            variedCadence: typeof c.varied_cadence === 'boolean' ? c.varied_cadence : localResume.checklist.variedCadence
+          },
+          source: llm.source
+        });
+      }
+
+      return NextResponse.json({ ...localResume, source: 'local' });
     }
 
     const llm = await callLLM(
